@@ -20,7 +20,7 @@
 #define LVDA_IOC_MAGIC 'V'
 
 #define LVDA_PROTOCOL_MAJOR 2
-#define LVDA_PROTOCOL_MINOR 3
+#define LVDA_PROTOCOL_MINOR 4
 #define LVDA_PROTOCOL_PATCH 0
 
 /* Feature flags for lvda_add.flags. */
@@ -109,6 +109,17 @@ struct lvda_version {
  * A capturer waits with LVDA_DRM_WAIT_PRESENT, then takes the newest
  * presented framebuffer with LVDA_DRM_GET_FRAME. Missed sequences are
  * coalesced: GET_FRAME always returns the newest one.
+ *
+ * Protocol 2.4 adds, without breaking 2.3 callers:
+ *   - LVDA_PRESENT_PENDING in lvda_wait_present.flags: a newer commit has
+ *     been submitted for the CRTC but has not been presented yet;
+ *   - per-plane sync_file fences in lvda_frame, on request. The struct grew
+ *     from 112 to 144 bytes. The DRM core zero-fills the tail for a caller
+ *     built against 2.3 and copies back only the bytes that caller passed, so
+ *     old binaries keep working and never receive fences. A caller built
+ *     against 2.4 running on a 2.3 module gets its own input tail back
+ *     unchanged; it must trust sync_file_fds only when LVDA_FRAME_SYNC_FILES
+ *     is set in flags.
  */
 #define LVDA_DRM_IOCTL_BASE    'd'   /* == DRM_IOCTL_BASE */
 #define LVDA_DRM_COMMAND_BASE  0x40  /* == DRM_COMMAND_BASE */
@@ -120,10 +131,16 @@ struct lvda_version {
 /* lvda_wait_present.flags (OUT) */
 #define LVDA_PRESENT_CHANGED (1u << 0)  /* sequence differs from the input */
 #define LVDA_PRESENT_TIMEOUT (1u << 1)  /* timed out (or query) unchanged */
+#define LVDA_PRESENT_PENDING (1u << 2)  /* >= 2.4: newer commit not presented yet */
 
-/* lvda_frame.flags (OUT): exactly one is set. */
+/* lvda_frame.flags (OUT): exactly one of READY / EMPTY is set. */
 #define LVDA_FRAME_READY (1u << 0)  /* descriptors below are valid */
 #define LVDA_FRAME_EMPTY (1u << 1)  /* CRTC off or no visible primary fb */
+#define LVDA_FRAME_SYNC_FILES (1u << 2) /* >= 2.4: sync_file_fds were filled */
+
+/* lvda_frame.request (IN, >= 2.4) */
+#define LVDA_FRAME_REQ_SYNC_FILES (1u << 0)  /* export per-plane write fences */
+#define LVDA_FRAME_REQ_ALL        LVDA_FRAME_REQ_SYNC_FILES
 
 #define LVDA_FRAME_MAX_PLANES 4u
 
@@ -131,6 +148,8 @@ struct lvda_version {
  * Wait until crtc_id's presentation sequence differs from `sequence`, or
  * timeout_ms passes. timeout_ms == 0 is a non-blocking query. Returns the
  * newest sequence and its CLOCK_MONOTONIC completion time either way.
+ * PENDING (>= 2.4) means another commit for this CRTC is in flight, so a
+ * newer presentation will follow within about one refresh period.
  */
 struct lvda_wait_present {
 	__u32 crtc_id;          /* IN: DRM CRTC object id */
@@ -148,6 +167,15 @@ struct lvda_wait_present {
  * renders on a GPU and scans out here) is returned as its original DMA-BUF,
  * so the encoder reads the render GPU's memory with no copy. dma_buf_fds
  * are close-on-exec and owned by the caller; unused entries are -1.
+ *
+ * With LVDA_FRAME_REQ_SYNC_FILES (>= 2.4), sync_file_fds[i] is a
+ * close-on-exec sync_file for the unsignalled write fences on plane i's
+ * buffer, or -1 when there are none. Waiting on it before reading covers
+ * writes already started when GET_FRAME ran, not ones that start later.
+ * The atomic commit already waits for the producer's fences before the
+ * frame is presented, so -1 is the normal result; a fence appears only
+ * when the producer has started writing the buffer again since it was
+ * presented.
  */
 struct lvda_frame {
 	__u32 crtc_id;          /* IN: DRM CRTC object id */
@@ -163,6 +191,10 @@ struct lvda_frame {
 	__u32 pitches[LVDA_FRAME_MAX_PLANES];      /* OUT */
 	__u32 offsets[LVDA_FRAME_MAX_PLANES];      /* OUT */
 	__u32 reserved[4];      /* MBZ */
+	/* protocol >= 2.4 */
+	__u32 request;          /* IN: LVDA_FRAME_REQ_* */
+	__s32 sync_file_fds[LVDA_FRAME_MAX_PLANES]; /* IN: MBZ; OUT: fence or -1 */
+	__u32 reserved2[3];     /* MBZ */
 };
 
 #define DRM_IOCTL_LVDA_WAIT_PRESENT \
@@ -177,7 +209,7 @@ _Static_assert(sizeof(struct lvda_add)     == 104, "lvda_add ABI drift");
 _Static_assert(sizeof(struct lvda_remove)  == 8,  "lvda_remove ABI drift");
 _Static_assert(sizeof(struct lvda_version) == 4,  "lvda_version ABI drift");
 _Static_assert(sizeof(struct lvda_wait_present) == 32, "lvda_wait_present ABI drift");
-_Static_assert(sizeof(struct lvda_frame)   == 112, "lvda_frame ABI drift");
+_Static_assert(sizeof(struct lvda_frame)   == 144, "lvda_frame ABI drift");
 #endif
 
 #endif /* _UAPI_LINUX_LVDA_H */

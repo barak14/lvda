@@ -155,6 +155,26 @@ frames. Two driver-private ioctls on the lvda DRM card (`uapi/lvda.h`, also
 Missed sequences are coalesced: a slow consumer always gets the newest
 frame. The design follows Vibeshine's VKMS fork (`WAIT_PRESENT`/`GET_FRAME`).
 
+Protocol 2.4 adds two things, both from the same fork:
+
+- **Pending commits.** `WAIT_PRESENT` sets `LVDA_PRESENT_PENDING` while a
+  commit touching the monitor has been submitted but not yet presented. A
+  capturer can use it to hold a frame briefly when a newer one will replace
+  it within a refresh period, instead of sending the older one.
+- **Write fences.** With `LVDA_FRAME_REQ_SYNC_FILES` in `lvda_frame.request`,
+  `GET_FRAME` also returns, per plane, a close-on-exec `sync_file` for the
+  unsignalled write fences on the buffer, or -1 when there are none.
+  Waiting on it before reading keeps the encoder from reading a buffer the
+  compositor had already started drawing into again when `GET_FRAME` ran;
+  it cannot cover writes that start later. The atomic commit already waited
+  for the producer before the frame was presented, so -1 is the usual
+  answer.
+
+`lvda_frame` grew from 112 to 144 bytes for the fences. The DRM ioctl core
+handles both sizes, so 2.3 binaries keep working unchanged and never receive
+fences. A 2.4 binary on an older module must trust `sync_file_fds` only when
+`LVDA_FRAME_SYNC_FILES` is set in `flags`.
+
 ## Observability
 
 | Where | What |

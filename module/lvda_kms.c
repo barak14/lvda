@@ -23,6 +23,9 @@
 #include <linux/atomic.h>
 #include <linux/bits.h>
 #include <linux/dma-fence.h>
+#include <linux/dma-resv.h>
+#include <linux/file.h>
+#include <linux/sync_file.h>
 #include <linux/hrtimer.h>
 #include <linux/ktime.h>
 #include <linux/minmax.h>
@@ -129,6 +132,8 @@ struct lvda_monitor {
 	atomic64_t present_sequence;
 	u64 present_timestamp_ns;		/* under present_lock */
 	struct drm_framebuffer *present_fb;	/* under present_lock */
+	/* Commits touching this monitor submitted but not yet published. */
+	atomic_t pending_commits;
 #if LVDA_HAS_VBLANK_HELPER
 	/* Serializes synthetic vblank generation (periodic and VRR timers). */
 	spinlock_t vblank_lock;
@@ -225,6 +230,23 @@ static void lvda_build_primary_modifiers(void)
 static_assert(LVDA_DRM_IOCTL_BASE == DRM_IOCTL_BASE);
 static_assert(LVDA_DRM_COMMAND_BASE == DRM_COMMAND_BASE);
 
+/* Whether a commit touches this monitor's CRTC or one of its planes. The
+ * same test decides both the pending count and the publication, so every
+ * commit counted as pending is published exactly once. */
+static bool lvda_commit_touches(lvda_atomic_txn *state,
+				struct lvda_monitor *mon)
+{
+	return drm_atomic_get_new_crtc_state(state, &mon->crtc) ||
+	       drm_atomic_get_new_plane_state(state, &mon->primary) ||
+	       drm_atomic_get_new_plane_state(state, &mon->cursor);
+}
+
+static void lvda_pending_put(struct lvda_monitor *mon)
+{
+	if (WARN_ON_ONCE(atomic_dec_if_positive(&mon->pending_commits) < 0))
+		atomic_set(&mon->pending_commits, 0);
+}
+
 /*
  * Publish a presentation on every monitor this commit touched. Runs from the
  * commit tail once the flip has completed, so the sequence advances when the
@@ -244,8 +266,7 @@ static void lvda_publish_presentations(lvda_atomic_txn *state)
 		struct drm_framebuffer *old_fb = NULL, *new_fb = NULL;
 		bool update_fb = false;
 
-		if (!crtc_state && !primary &&
-		    !drm_atomic_get_new_plane_state(state, &mon->cursor))
+		if (!lvda_commit_touches(state, mon))
 			continue;
 
 		if (crtc_state && !crtc_state->active) {
@@ -266,6 +287,7 @@ static void lvda_publish_presentations(lvda_atomic_txn *state)
 		}
 		mon->present_timestamp_ns = ktime_get_ns();
 		atomic64_inc(&mon->present_sequence);
+		lvda_pending_put(mon);
 		spin_unlock(&mon->present_lock);
 
 		if (old_fb)
@@ -296,6 +318,39 @@ static void lvda_atomic_commit_tail(lvda_atomic_txn *state)
 #endif
 	lvda_publish_presentations(state);
 	drm_atomic_helper_cleanup_planes(dev, state);
+}
+
+/*
+ * Count the commit as pending on every monitor it touches before handing it
+ * to the helper, so WAIT_PRESENT can report LVDA_PRESENT_PENDING until the
+ * commit tail publishes it. A commit the helper refuses is never published,
+ * so its count is dropped here.
+ */
+static int lvda_atomic_commit(struct drm_device *dev, lvda_atomic_txn *state,
+			      bool nonblock)
+{
+	struct lvda_device *ldev = to_lvda(dev);
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < ldev->n_monitors; i++)
+		if (lvda_commit_touches(state, &ldev->monitors[i]))
+			atomic_inc(&ldev->monitors[i].pending_commits);
+
+	ret = drm_atomic_helper_commit(dev, state, nonblock);
+	if (ret) {
+		for (i = 0; i < ldev->n_monitors; i++) {
+			struct lvda_monitor *mon = &ldev->monitors[i];
+
+			if (!lvda_commit_touches(state, mon))
+				continue;
+			spin_lock(&mon->present_lock);
+			lvda_pending_put(mon);
+			spin_unlock(&mon->present_lock);
+			wake_up_interruptible_all(&mon->present_waitq);
+		}
+	}
+	return ret;
 }
 
 static struct lvda_monitor *lvda_find_monitor(struct drm_device *dev,
@@ -337,6 +392,8 @@ static int lvda_wait_present_ioctl(struct drm_device *dev, void *data,
 	spin_unlock(&mon->present_lock);
 	req->flags = req->sequence != requested ? LVDA_PRESENT_CHANGED
 						: LVDA_PRESENT_TIMEOUT;
+	if (atomic_read(&mon->pending_commits))
+		req->flags |= LVDA_PRESENT_PENDING;
 	return 0;
 }
 
@@ -359,6 +416,37 @@ static int lvda_export_obj_fd(struct drm_device *dev, struct drm_file *file,
 	return ret;
 }
 
+/*
+ * Install a sync_file for the unsignalled write fences on obj's buffer, or
+ * return -1 when there are none. obj->resv is the DMA-BUF's reservation
+ * object for both native and PRIME-imported objects.
+ */
+static int lvda_export_write_fence(struct drm_gem_object *obj)
+{
+	struct dma_fence *fence = NULL;
+	struct sync_file *sync_file;
+	int fd, ret;
+
+	ret = dma_resv_get_singleton(obj->resv, DMA_RESV_USAGE_WRITE, &fence);
+	if (ret)
+		return ret;
+	if (!fence)
+		return -1;
+
+	sync_file = sync_file_create(fence);
+	dma_fence_put(fence);
+	if (!sync_file)
+		return -ENOMEM;
+
+	fd = get_unused_fd_flags(O_CLOEXEC);
+	if (fd < 0) {
+		fput(sync_file->file);
+		return fd;
+	}
+	fd_install(fd, sync_file->file);
+	return fd;
+}
+
 static int lvda_get_frame_ioctl(struct drm_device *dev, void *data,
 				struct drm_file *file)
 {
@@ -371,6 +459,14 @@ static int lvda_get_frame_ioctl(struct drm_device *dev, void *data,
 	for (i = 0; i < ARRAY_SIZE(req->reserved); i++)
 		if (req->reserved[i])
 			return -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(req->reserved2); i++)
+		if (req->reserved2[i])
+			return -EINVAL;
+	for (i = 0; i < LVDA_FRAME_MAX_PLANES; i++)
+		if (req->sync_file_fds[i])
+			return -EINVAL;
+	if (req->request & ~LVDA_FRAME_REQ_ALL)
+		return -EINVAL;
 	if (!capable(CAP_SYS_ADMIN))
 		return -EACCES;
 	mon = lvda_find_monitor(dev, file, req->crtc_id);
@@ -382,6 +478,7 @@ static int lvda_get_frame_ioctl(struct drm_device *dev, void *data,
 	req->width = req->height = req->fourcc = req->plane_count = 0;
 	for (i = 0; i < LVDA_FRAME_MAX_PLANES; i++) {
 		req->dma_buf_fds[i] = -1;
+		req->sync_file_fds[i] = -1;
 		req->pitches[i] = 0;
 		req->offsets[i] = 0;
 	}
@@ -405,16 +502,28 @@ static int lvda_get_frame_ioctl(struct drm_device *dev, void *data,
 		goto out;
 	}
 	for (i = 0; i < n; i++) {
-		ret = lvda_export_obj_fd(dev, file, drm_gem_fb_get_obj(fb, i),
-					 &req->dma_buf_fds[i]);
+		struct drm_gem_object *obj = drm_gem_fb_get_obj(fb, i);
+
+		ret = lvda_export_obj_fd(dev, file, obj, &req->dma_buf_fds[i]);
 		if (ret) {
 			req->dma_buf_fds[i] = -1;
 			goto out;
+		}
+		if (req->request & LVDA_FRAME_REQ_SYNC_FILES) {
+			int fence_fd = lvda_export_write_fence(obj);
+
+			if (fence_fd < -1) {
+				ret = fence_fd;
+				goto out;
+			}
+			req->sync_file_fds[i] = fence_fd;
 		}
 		req->pitches[i] = fb->pitches[i];
 		req->offsets[i] = fb->offsets[i];
 	}
 	req->flags = LVDA_FRAME_READY;
+	if (req->request & LVDA_FRAME_REQ_SYNC_FILES)
+		req->flags |= LVDA_FRAME_SYNC_FILES;
 	req->width = fb->width;
 	req->height = fb->height;
 	req->fourcc = fb->format->format;
@@ -428,7 +537,10 @@ out:
 		for (i = 0; i < LVDA_FRAME_MAX_PLANES; i++) {
 			if (req->dma_buf_fds[i] >= 0)
 				close_fd(req->dma_buf_fds[i]);
+			if (req->sync_file_fds[i] >= 0)
+				close_fd(req->sync_file_fds[i]);
 			req->dma_buf_fds[i] = -1;
+			req->sync_file_fds[i] = -1;
 		}
 	}
 	return ret;
@@ -762,7 +874,7 @@ static const struct drm_connector_helper_funcs lvda_connector_helper_funcs = {
 static const struct drm_mode_config_funcs lvda_mode_config_funcs = {
 	.fb_create = drm_gem_fb_create,
 	.atomic_check = drm_atomic_helper_check,
-	.atomic_commit = drm_atomic_helper_commit,
+	.atomic_commit = lvda_atomic_commit,
 };
 
 static const struct drm_mode_config_helper_funcs lvda_mode_config_helpers = {
@@ -1001,6 +1113,7 @@ static int lvda_init_monitor(struct lvda_device *ldev, unsigned int i)
 	atomic64_set(&mon->present_sequence, 0);
 	mon->present_timestamp_ns = 0;
 	mon->present_fb = NULL;
+	atomic_set(&mon->pending_commits, 0);
 	/* Registered after drmm_mode_config_init(), so this runs before the
 	 * mode-config cleanup that would flag a still-referenced fb. */
 	ret = drmm_add_action_or_reset(drm, lvda_present_cleanup, mon);

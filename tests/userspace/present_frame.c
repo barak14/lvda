@@ -10,6 +10,12 @@
  *   - with no commits, WAIT_PRESENT times out after ~timeout_ms;
  *   - a buffer PRIME-imported from another card (vgem in the VM) is exported
  *     as its original DMA-BUF (zero-copy);
+ *   - protocol 2.4: a submitted but unpresented flip sets
+ *     LVDA_PRESENT_PENDING, which clears once it is presented;
+ *   - protocol 2.4: GET_FRAME exports per-plane write fences on request:
+ *     -1 for an idle buffer, a live sync_file for a vgem write fence that
+ *     signals with it; a caller built against the 112-byte 2.3 struct still
+ *     works and receives no fences;
  *   - bad input is rejected; turning the CRTC off makes GET_FRAME EMPTY.
  *
  * Needs root (CAP_SYS_ADMIN, DRM master). Skips with success otherwise.
@@ -24,6 +30,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <dirent.h>
+#include <poll.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -94,18 +102,74 @@ static ino_t inode_of(int f)
 	return fstat(f, &st) == 0 ? st.st_ino : 0;
 }
 
-static int get_frame(struct lvda_frame *fr)
+static int get_frame_req(struct lvda_frame *fr, uint32_t request)
 {
 	memset(fr, 0, sizeof(*fr));
 	fr->crtc_id = crtc_id;
+	fr->request = request;
 	return ioctl(fd, DRM_IOCTL_LVDA_GET_FRAME, fr);
+}
+
+static int get_frame(struct lvda_frame *fr)
+{
+	return get_frame_req(fr, 0);
 }
 
 static void close_frame(struct lvda_frame *fr)
 {
-	for (unsigned int i = 0; i < LVDA_FRAME_MAX_PLANES; i++)
+	for (unsigned int i = 0; i < LVDA_FRAME_MAX_PLANES; i++) {
 		if (fr->dma_buf_fds[i] >= 0)
 			close(fr->dma_buf_fds[i]);
+		if ((fr->flags & LVDA_FRAME_SYNC_FILES) && fr->sync_file_fds[i] >= 0)
+			close(fr->sync_file_fds[i]);
+	}
+}
+
+/* lvda_frame as a protocol 2.3 binary sees it: the first 112 bytes. */
+struct lvda_frame_v23 {
+	uint32_t crtc_id, flags;
+	uint64_t sequence, timestamp_ns, modifier;
+	uint32_t width, height, fourcc, plane_count;
+	int32_t dma_buf_fds[4];
+	uint32_t pitches[4], offsets[4], reserved[4];
+};
+_Static_assert(sizeof(struct lvda_frame_v23) == 112, "2.3 lvda_frame size");
+#define DRM_IOCTL_LVDA_GET_FRAME_V23 \
+	_IOWR(LVDA_DRM_IOCTL_BASE, LVDA_DRM_COMMAND_BASE + LVDA_DRM_GET_FRAME, \
+	      struct lvda_frame_v23)
+
+static int count_fds(void)
+{
+	DIR *d = opendir("/proc/self/fd");
+	int n = 0;
+
+	if (!d)
+		return -1;
+	while (readdir(d))
+		n++;
+	closedir(d);
+	return n;
+}
+
+/* vgem fence ioctls (include/uapi/drm/vgem_drm.h), declared here so the
+ * test does not depend on where the distro installs that header. */
+struct test_vgem_fence_attach {
+	uint32_t handle, flags, out_fence, pad;
+};
+struct test_vgem_fence_signal {
+	uint32_t fence, flags;
+};
+#define TEST_VGEM_FENCE_WRITE 0x1
+#define TEST_IOCTL_VGEM_FENCE_ATTACH \
+	_IOWR('d', 0x40 + 0x1, struct test_vgem_fence_attach)
+#define TEST_IOCTL_VGEM_FENCE_SIGNAL \
+	_IOW('d', 0x40 + 0x2, struct test_vgem_fence_signal)
+
+static int fd_signalled(int f)
+{
+	struct pollfd p = { .fd = f, .events = POLLIN };
+
+	return poll(&p, 1, 0) == 1;
 }
 
 static int wait_present(uint64_t seq, uint32_t timeout_ms,
@@ -118,6 +182,9 @@ static int wait_present(uint64_t seq, uint32_t timeout_ms,
 	return ioctl(fd, DRM_IOCTL_LVDA_WAIT_PRESENT, w);
 }
 
+/* Source-card GEM handle of the buffer behind the last make_fb() fb. */
+static uint32_t last_src_handle;
+
 /* Dumb buffer on card `cfd` with an fb on the lvda card (via PRIME when
  * cfd is foreign). Returns the fb id and the buffer's own DMA-BUF fd. */
 static uint32_t make_fb(int cfd, int *dmabuf_out)
@@ -129,6 +196,7 @@ static uint32_t make_fb(int cfd, int *dmabuf_out)
 	if (drmModeCreateDumbBuffer(cfd, mode.hdisplay, mode.vdisplay, 32, 0,
 				    &handle, &pitch, &size))
 		return 0;
+	last_src_handle = handle;
 	if (drmPrimeHandleToFD(cfd, handle, DRM_CLOEXEC | DRM_RDWR, &dmabuf))
 		return 0;
 	if (cfd == fd)
@@ -304,6 +372,21 @@ int main(void)
 	fr.reserved[3] = 1;
 	check(ioctl(fd, DRM_IOCTL_LVDA_GET_FRAME, &fr) < 0 && errno == EINVAL,
 	      "GET_FRAME rejects nonzero reserved");
+	memset(&fr, 0, sizeof(fr));
+	fr.crtc_id = crtc_id;
+	fr.request = 1u << 7;
+	check(ioctl(fd, DRM_IOCTL_LVDA_GET_FRAME, &fr) < 0 && errno == EINVAL,
+	      "GET_FRAME rejects unknown request bits");
+	memset(&fr, 0, sizeof(fr));
+	fr.crtc_id = crtc_id;
+	fr.sync_file_fds[0] = 3;
+	check(ioctl(fd, DRM_IOCTL_LVDA_GET_FRAME, &fr) < 0 && errno == EINVAL,
+	      "GET_FRAME rejects nonzero sync_file_fds on input");
+	memset(&fr, 0, sizeof(fr));
+	fr.crtc_id = crtc_id;
+	fr.reserved2[2] = 1;
+	check(ioctl(fd, DRM_IOCTL_LVDA_GET_FRAME, &fr) < 0 && errno == EINVAL,
+	      "GET_FRAME rejects nonzero reserved2");
 
 	/* --- modeset: frame exported, same buffer -------------------- */
 	int dmabuf[2];
@@ -331,9 +414,48 @@ int main(void)
 
 	close_frame(&fr);
 
+	/* --- 2.4: write fences on request ---------------------------- */
+	check(get_frame(&fr) == 0 && fr.flags == LVDA_FRAME_READY &&
+	      fr.sync_file_fds[0] == -1,
+	      "without a request: no SYNC_FILES flag, sync_file_fds are -1");
+	close_frame(&fr);
+	check(get_frame_req(&fr, LVDA_FRAME_REQ_SYNC_FILES) == 0 &&
+	      fr.flags == (LVDA_FRAME_READY | LVDA_FRAME_SYNC_FILES) &&
+	      fr.sync_file_fds[0] == -1 && fr.sync_file_fds[1] == -1,
+	      "with a request: SYNC_FILES set, an idle buffer has no fence (-1)");
+	close_frame(&fr);
+
+	/* --- 2.4: a 2.3 binary (112-byte struct) still works ---------- */
+	{
+		struct lvda_frame_v23 old;
+		int before = count_fds();
+
+		memset(&old, 0, sizeof(old));
+		old.crtc_id = crtc_id;
+		check(ioctl(fd, DRM_IOCTL_LVDA_GET_FRAME_V23, &old) == 0 &&
+		      old.flags == LVDA_FRAME_READY && old.sequence == seq1 &&
+		      old.dma_buf_fds[0] >= 0 &&
+		      inode_of(old.dma_buf_fds[0]) == inode_of(dmabuf[0]),
+		      "2.3-sized GET_FRAME returns the frame");
+		if (old.dma_buf_fds[0] >= 0)
+			close(old.dma_buf_fds[0]);
+		check(count_fds() == before,
+		      "2.3-sized GET_FRAME leaves no extra descriptors behind");
+	}
+
+	/* --- 2.4: PENDING ---------------------------------------------- */
+	check(wait_present(seq1, 0, &w) == 0 && !(w.flags & LVDA_PRESENT_PENDING),
+	      "no PENDING once the blocking modeset has been presented");
+
 	/* --- a queued flip wakes a blocked waiter -------------------- */
 	check(commit_fb(fb[1], DRM_MODE_ATOMIC_NONBLOCK) == 0,
 	      "nonblocking flip queued");
+	check(wait_present(seq1, 0, &w) == 0, "query right after the flip");
+	if (w.sequence == seq1)
+		check(w.flags == (LVDA_PRESENT_TIMEOUT | LVDA_PRESENT_PENDING),
+		      "the queued, unpresented flip reports PENDING");
+	else
+		printf("note: flip presented before the query; PENDING not observable\n");
 	double t0 = now_ms();
 
 	check(wait_present(seq1, 1000, &w) == 0 &&
@@ -370,6 +492,39 @@ int main(void)
 		      inode_of(fr.dma_buf_fds[0]) == inode_of(vdmabuf),
 		      "imported fb is exported as the exporter's own DMA-BUF");
 		close_frame(&fr);
+
+		/* A writer that starts on the presented buffer shows up as a
+		 * live fence that signals together with the writer's. */
+		struct test_vgem_fence_attach fa = {
+			.handle = last_src_handle, .flags = TEST_VGEM_FENCE_WRITE,
+		};
+		drmVersionPtr fv = drmGetVersion(foreign);
+		int is_vgem = fv && fv->name && strcmp(fv->name, "vgem") == 0;
+
+		drmFreeVersion(fv);
+		if (!is_vgem || ioctl(foreign, TEST_IOCTL_VGEM_FENCE_ATTACH, &fa)) {
+			printf("skip: fence export check needs vgem fences\n");
+		} else {
+			check(get_frame_req(&fr, LVDA_FRAME_REQ_SYNC_FILES) == 0 &&
+			      (fr.flags & LVDA_FRAME_SYNC_FILES) &&
+			      fr.sync_file_fds[0] >= 0,
+			      "a pending vgem write fence is exported as a sync_file");
+			int sf = fr.sync_file_fds[0];
+
+			check(sf >= 0 && !fd_signalled(sf),
+			      "the exported fence is unsignalled while vgem writes");
+			struct test_vgem_fence_signal fs = { .fence = fa.out_fence };
+
+			check(ioctl(foreign, TEST_IOCTL_VGEM_FENCE_SIGNAL, &fs) == 0,
+			      "vgem fence signalled");
+			check(sf >= 0 && fd_signalled(sf),
+			      "the exported fence signals with the vgem fence");
+			close_frame(&fr);
+			check(get_frame_req(&fr, LVDA_FRAME_REQ_SYNC_FILES) == 0 &&
+			      fr.sync_file_fds[0] == -1,
+			      "no fence once the writer is done");
+			close_frame(&fr);
+		}
 	}
 
 	/* --- CRTC off: EMPTY ----------------------------------------- */
