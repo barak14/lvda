@@ -70,6 +70,25 @@ typedef struct drm_atomic_state lvda_atomic_txn;
 #endif
 
 /*
+ * Linux 7.3 added atomic_create_state to the plane, CRTC and connector
+ * function tables; 7.4 removed .reset from the plane and CRTC tables, and the
+ * connector's .reset is removed after it. drm_mode_config_reset() on 7.3
+ * uses atomic_create_state when .reset is absent.
+ */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
+#define LVDA_PLANE_STATE_INIT \
+	.atomic_create_state = drm_atomic_helper_plane_create_state
+#define LVDA_CRTC_STATE_INIT \
+	.atomic_create_state = drm_atomic_helper_crtc_create_state
+#define LVDA_CONNECTOR_STATE_INIT \
+	.atomic_create_state = drm_atomic_helper_connector_create_state
+#else
+#define LVDA_PLANE_STATE_INIT .reset = drm_atomic_helper_plane_reset
+#define LVDA_CRTC_STATE_INIT .reset = drm_atomic_helper_crtc_reset
+#define LVDA_CONNECTOR_STATE_INIT .reset = drm_atomic_helper_connector_reset
+#endif
+
+/*
  * Linux 7.0 added the DRM vblank-timer helpers. With them, lvda emulates a
  * real vblank (fixed-rate when VRR is off, one capped vblank per flip when VRR
  * is on). Older kernels get a driver-owned fixed-rate vblank timer and do
@@ -990,7 +1009,7 @@ static const struct drm_plane_funcs lvda_plane_funcs = {
 	.update_plane = drm_atomic_helper_update_plane,
 	.disable_plane = drm_atomic_helper_disable_plane,
 	.destroy = drm_plane_cleanup,
-	.reset = drm_atomic_helper_plane_reset,
+	LVDA_PLANE_STATE_INIT,
 	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
 	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
 };
@@ -1001,7 +1020,7 @@ static const struct drm_plane_helper_funcs lvda_plane_helper_funcs = {
 };
 
 static const struct drm_crtc_funcs lvda_crtc_funcs = {
-	.reset = drm_atomic_helper_crtc_reset,
+	LVDA_CRTC_STATE_INIT,
 	.destroy = drm_crtc_cleanup,
 	.set_config = drm_atomic_helper_set_config,
 	.page_flip = drm_atomic_helper_page_flip,
@@ -1036,7 +1055,7 @@ static const struct drm_encoder_funcs lvda_encoder_funcs = {
 static const struct drm_connector_funcs lvda_connector_funcs = {
 	.fill_modes = drm_helper_probe_single_connector_modes,
 	.detect = lvda_connector_detect,
-	.reset = drm_atomic_helper_connector_reset,
+	LVDA_CONNECTOR_STATE_INIT,
 	.destroy = drm_connector_cleanup,
 	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
 	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,

@@ -26,8 +26,21 @@ Distro/kernel detail for the VM probes lives in
 | Suite | Runs where | Checks |
 |---|---|---|
 | `tests/host/test_edid` | Any host | EDID conformance against golden vectors — the synthesizer is deterministic |
-| `tests/userspace/` (`make -C module vng-test`; pass `KREL=`/`KDIR=` for another installed kernel) | VM with the module loaded | Add/remove, fd reaping, pool cap, EDID bytes, DisplayID modes, connector caps (VRR on ≥ 7.0, not advertised before, HDR metadata, BT.2020, max bpc), cursor plane, `kmsgrab` round-trip, PRIME import (vgem → lvda), scanout modifiers, debugfs table, ABI version, vblank pacing (fixed-rate with VRR off on every kernel; capped one-vblank-per-flip with VRR on, ≥ 7.0), presentation events (`WAIT_PRESENT` wakes on flips and times out when idle; `GET_FRAME` exports the scanned-out buffer, including a vgem-imported one as its own DMA-BUF; `PENDING` while a queued flip is unpresented; per-plane write fences on request, including a live vgem fence that signals with its writer; cursor-only and same-fb commits advance `sequence` but not `frame_sequence`; `REQ_FRAME` waits ignore cursor moves; 112-byte 2.3 `GET_FRAME` and 32-byte 2.4 `WAIT_PRESENT` callers still work), in-place `SET_MODE` (new EDID, same connector, owner-only). Run on 7.3.8 and 6.18.67 LTS |
+| `tests/userspace/` (`make -C module vng-test`; pass `KREL=`/`KDIR=` for another installed kernel) | VM with the module loaded | Add/remove, fd reaping, pool cap, EDID bytes, DisplayID modes, connector caps (VRR on ≥ 7.0, not advertised before, HDR metadata, BT.2020, max bpc), cursor plane, `kmsgrab` round-trip, PRIME import (vgem → lvda), scanout modifiers, debugfs table, ABI version, vblank pacing (fixed-rate with VRR off on every kernel; capped one-vblank-per-flip with VRR on, ≥ 7.0), presentation events (`WAIT_PRESENT` wakes on flips and times out when idle; `GET_FRAME` exports the scanned-out buffer, including a vgem-imported one as its own DMA-BUF; `PENDING` while a queued flip is unpresented; per-plane write fences on request, including a live vgem fence that signals with its writer; cursor-only and same-fb commits advance `sequence` but not `frame_sequence`; `REQ_FRAME` waits ignore cursor moves; 112-byte 2.3 `GET_FRAME` and 32-byte 2.4 `WAIT_PRESENT` callers still work), in-place `SET_MODE` (new EDID, same connector, owner-only). Run on 7.3.8, 6.18.67 LTS and 7.4-rc6 |
 | `tests/host/*_probe` | Any machine running lvda; the last two need a real GPU | Software GBM/EGL (`gbm_probe`), atomic modeset + capture (`kms_scanout_probe`), GPU buffer import (`prime_import_probe`), modifier filtering (`scanout_modifiers_probe`) |
+
+To test against a kernel that is not installed yet, build it in a source tree
+with the DRM pieces the suite needs, then point `vng-test` at that tree:
+
+```sh
+cd ~/src/linux && vng -b --configitem CONFIG_DRM=y \
+  --configitem CONFIG_DRM_KMS_HELPER=y --configitem CONFIG_DRM_GEM_SHMEM_HELPER=y \
+  --configitem CONFIG_DRM_VGEM=m --configitem CONFIG_DEBUG_FS=y
+make -C module vng-test KDIR=~/src/linux LLVM= KREL=7.4.0-rc6 \
+  KIMG=~/src/linux/arch/x86/boot/bzImage
+```
+
+`LLVM=` matches a gcc-built tree; drop it for a clang-built one.
 
 `sync-and-probe.sh <ssh-alias> [probe]` pushes the tree to a VM, builds and
 loads the module, and runs a probe there.
