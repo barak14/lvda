@@ -16,6 +16,10 @@
  *     -1 for an idle buffer, a live sync_file for a vgem write fence that
  *     signals with it; a caller built against the 112-byte 2.3 struct still
  *     works and receives no fences;
+ *   - protocol 2.5: cursor-only commits and same-buffer re-commits advance
+ *     only the presentation sequence; primary flips advance both counters;
+ *     a frame waiter ignores the cursor commit and wakes on the primary flip;
+ *     a 32-byte 2.4 WAIT_PRESENT caller still waits on all presentations;
  *   - bad input is rejected; turning the CRTC off makes GET_FRAME EMPTY.
  *
  * Needs root (CAP_SYS_ADMIN, DRM master). Skips with success otherwise.
@@ -33,6 +37,7 @@
 #include <dirent.h>
 #include <poll.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -48,11 +53,12 @@ static int failures;
 static uint32_t crtc_id, plane_id, conn_id;
 static drmModeModeInfo mode;
 
-static void check(int ok, const char *what)
+static int check(int ok, const char *what)
 {
 	printf("%s: %s\n", ok ? "ok  " : "FAIL", what);
 	if (!ok)
 		failures++;
+	return ok;
 }
 
 static double now_ms(void)
@@ -137,6 +143,16 @@ _Static_assert(sizeof(struct lvda_frame_v23) == 112, "2.3 lvda_frame size");
 #define DRM_IOCTL_LVDA_GET_FRAME_V23 \
 	_IOWR(LVDA_DRM_IOCTL_BASE, LVDA_DRM_COMMAND_BASE + LVDA_DRM_GET_FRAME, \
 	      struct lvda_frame_v23)
+
+struct lvda_wait_present_v24 {
+	uint32_t crtc_id, timeout_ms;
+	uint64_t sequence, timestamp_ns;
+	uint32_t flags, reserved;
+};
+_Static_assert(sizeof(struct lvda_wait_present_v24) == 32, "2.4 lvda_wait_present size");
+#define DRM_IOCTL_LVDA_WAIT_PRESENT_V24 \
+	_IOWR(LVDA_DRM_IOCTL_BASE, LVDA_DRM_COMMAND_BASE + LVDA_DRM_WAIT_PRESENT, \
+	      struct lvda_wait_present_v24)
 
 static int count_fds(void)
 {
@@ -224,6 +240,167 @@ static int commit_fb(uint32_t fb, uint32_t flags)
 	ret = drmModeAtomicCommit(fd, req, flags, NULL);
 	drmModeAtomicFree(req);
 	return ret;
+}
+
+#define CURSOR_SIZE 64u
+
+static uint32_t make_cursor_fb(uint32_t *handle)
+{
+	uint32_t pitch, fb;
+	uint64_t size;
+
+	if (drmModeCreateDumbBuffer(fd, CURSOR_SIZE, CURSOR_SIZE, 32, 0,
+				    handle, &pitch, &size))
+		return 0;
+
+	uint32_t handles[4] = { *handle }, pitches[4] = { pitch };
+	uint32_t offsets[4] = { 0 };
+
+	if (drmModeAddFB2(fd, CURSOR_SIZE, CURSOR_SIZE, DRM_FORMAT_ARGB8888,
+			  handles, pitches, offsets, &fb, 0)) {
+		drmModeDestroyDumbBuffer(fd, *handle);
+		return 0;
+	}
+	return fb;
+}
+
+static int commit_cursor(uint32_t plane, uint32_t fb)
+{
+	const struct { const char *name; uint64_t value; } props[] = {
+		{ "FB_ID", fb }, { "CRTC_ID", fb ? crtc_id : 0 },
+		{ "SRC_X", 0 }, { "SRC_Y", 0 },
+		{ "SRC_W", CURSOR_SIZE << 16 }, { "SRC_H", CURSOR_SIZE << 16 },
+		{ "CRTC_X", 0 }, { "CRTC_Y", 0 },
+		{ "CRTC_W", CURSOR_SIZE }, { "CRTC_H", CURSOR_SIZE },
+	};
+	drmModeAtomicReqPtr req = drmModeAtomicAlloc();
+	int ret = -1;
+
+	if (!req)
+		return -1;
+	for (size_t i = 0; i < sizeof(props) / sizeof(props[0]); i++) {
+		uint32_t id = prop_id(plane, DRM_MODE_OBJECT_PLANE, props[i].name);
+
+		if (!id || drmModeAtomicAddProperty(req, plane, id, props[i].value) < 0)
+			goto out;
+	}
+	ret = drmModeAtomicCommit(fd, req, 0, NULL);
+out:
+	drmModeAtomicFree(req);
+	return ret;
+}
+
+static int waiter_sleeping(pid_t pid, double deadline)
+{
+	char path[64], stat[256];
+	const struct timespec pause = { .tv_nsec = 1000000 };
+
+	snprintf(path, sizeof(path), "/proc/%ld/stat", (long)pid);
+	do {
+		FILE *f = fopen(path, "r");
+		if (!f)
+			return 0;
+		char *end = fgets(stat, sizeof(stat), f) ? strrchr(stat, ')') : NULL;
+		fclose(f);
+		if (end && end[1] == ' ' && end[2] == 'S')
+			return 1;
+		if (!end || end[2] == 'Z')
+			return 0;
+		nanosleep(&pause, NULL);
+	} while (now_ms() < deadline);
+	return 0;
+}
+
+static void check_frame_wait(const struct lvda_wait_present *prev,
+			     uint32_t cursor, uint32_t fb)
+{
+	const uint32_t timeout = cursor ? 500 : LVDA_PRESENT_MAX_TIMEOUT_MS;
+	const uint32_t outcome = cursor ? LVDA_PRESENT_TIMEOUT : LVDA_PRESENT_CHANGED;
+	double deadline = now_ms() + timeout / 2;
+	pid_t pid = fork();
+
+	if (!check(pid >= 0, "start REQ_FRAME waiter"))
+		return;
+	if (pid == 0) {
+		struct lvda_wait_present w = {
+			.crtc_id = crtc_id,
+			.timeout_ms = timeout,
+			.sequence = prev->sequence,
+			.frame_sequence = prev->frame_sequence,
+			.request = LVDA_PRESENT_REQ_FRAME,
+		};
+		double start = now_ms();
+		int ret = ioctl(fd, DRM_IOCTL_LVDA_WAIT_PRESENT, &w);
+		double elapsed = now_ms() - start;
+
+		_exit(ret == 0 && w.flags == (outcome | LVDA_PRESENT_FRAME_SEQ) &&
+		      w.sequence == prev->sequence + 1 &&
+		      w.frame_sequence == prev->frame_sequence + (cursor ? 0u : 1u) &&
+		      (cursor ? elapsed >= timeout - 30 : elapsed < timeout)
+		      ? EXIT_SUCCESS : EXIT_FAILURE);
+	}
+
+	/* WAIT_PRESENT is the child's only blocking operation before _exit. */
+	if (check(waiter_sleeping(pid, deadline), "REQ_FRAME waiter is blocked before commit"))
+		check((cursor ? commit_cursor(cursor, fb) : commit_fb(fb, 0)) == 0,
+		      cursor ? "commit only the cursor plane" : "flip the primary plane");
+
+	int status;
+	pid_t done;
+
+	do {
+		done = waitpid(pid, &status, 0);
+	} while (done < 0 && errno == EINTR);
+	check(done == pid && WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS,
+	      cursor ? "REQ_FRAME times out across a cursor commit (sequence +1 only)"
+		     : "REQ_FRAME wakes on a primary flip (both counters +1)");
+}
+
+static void check_frame_sequence(uint32_t cursor, uint32_t current, uint32_t next)
+{
+	struct lvda_wait_present prev, w;
+	uint32_t handle, fb;
+
+	if (!check(cursor != 0, "CRTC has a cursor plane"))
+		return;
+	fb = make_cursor_fb(&handle);
+	if (!check(fb != 0, "create ARGB8888 cursor framebuffer"))
+		return;
+	if (!check(wait_present(0, 0, &prev) == 0, "query counters before cursor commit"))
+		goto out;
+	check_frame_wait(&prev, cursor, fb);
+	if (!check(wait_present(prev.sequence, 0, &w) == 0,
+		   "query counters after cursor commit"))
+		goto out;
+	check(w.flags == (LVDA_PRESENT_CHANGED | LVDA_PRESENT_FRAME_SEQ) &&
+	      w.sequence == prev.sequence + 1 && w.frame_sequence == prev.frame_sequence,
+	      "cursor-only commit advances only the presentation sequence");
+
+	struct lvda_wait_present_v24 old = { .crtc_id = crtc_id, .sequence = prev.sequence };
+	const uint32_t old_flags = LVDA_PRESENT_CHANGED | LVDA_PRESENT_TIMEOUT | LVDA_PRESENT_PENDING;
+
+	check(ioctl(fd, DRM_IOCTL_LVDA_WAIT_PRESENT_V24, &old) == 0 &&
+	      (old.flags & old_flags) == LVDA_PRESENT_CHANGED &&
+	      old.sequence == w.sequence && old.timestamp_ns == w.timestamp_ns,
+	      "2.4-sized WAIT_PRESENT sees the cursor presentation");
+	old = (struct lvda_wait_present_v24){ .crtc_id = crtc_id, .sequence = w.sequence };
+	check(ioctl(fd, DRM_IOCTL_LVDA_WAIT_PRESENT_V24, &old) == 0 &&
+	      (old.flags & old_flags) == LVDA_PRESENT_TIMEOUT && old.sequence == w.sequence,
+	      "2.4-sized WAIT_PRESENT reports an unchanged sequence");
+
+	prev = w;
+	if (!check(commit_fb(current, 0) == 0, "re-commit the same primary framebuffer") ||
+	    !check(wait_present(prev.sequence, 0, &w) == 0,
+		   "query counters after re-committing the primary framebuffer"))
+		goto out;
+	check(w.flags == (LVDA_PRESENT_CHANGED | LVDA_PRESENT_FRAME_SEQ) &&
+	      w.sequence == prev.sequence + 1 && w.frame_sequence == prev.frame_sequence,
+	      "same primary framebuffer advances only the presentation sequence");
+	check_frame_wait(&w, 0, next);
+out:
+	check(commit_cursor(cursor, 0) == 0, "disable cursor plane");
+	drmModeRmFB(fd, fb);
+	drmModeDestroyDumbBuffer(fd, handle);
 }
 
 static int modeset(uint32_t fb, int on)
@@ -329,11 +506,22 @@ int main(void)
 		return skip("no connected connector");
 	crtc_id = res->crtcs[0];
 	drmModePlaneResPtr planes = drmModeGetPlaneResources(fd);
+	uint32_t cursor_id = 0;
 
-	for (uint32_t i = 0; planes && i < planes->count_planes && !plane_id; i++)
-		if (prop_val(planes->planes[i], DRM_MODE_OBJECT_PLANE, "type") ==
-		    DRM_PLANE_TYPE_PRIMARY)
-			plane_id = planes->planes[i];
+	for (uint32_t i = 0; planes && i < planes->count_planes; i++) {
+		drmModePlanePtr plane = drmModeGetPlane(fd, planes->planes[i]);
+
+		if (plane && (plane->possible_crtcs & 1u)) {
+			uint64_t type = prop_val(plane->plane_id, DRM_MODE_OBJECT_PLANE, "type");
+
+			if (type == DRM_PLANE_TYPE_PRIMARY)
+				plane_id = plane->plane_id;
+			else if (type == DRM_PLANE_TYPE_CURSOR)
+				cursor_id = plane->plane_id;
+		}
+		drmModeFreePlane(plane);
+	}
+	drmModeFreePlaneResources(planes);
 	if (!plane_id)
 		return skip("no primary plane");
 
@@ -346,18 +534,21 @@ int main(void)
 	}
 	uint64_t seq0 = w.sequence;
 
-	check(w.flags == (seq0 ? LVDA_PRESENT_CHANGED : LVDA_PRESENT_TIMEOUT),
+	check(w.flags & LVDA_PRESENT_FRAME_SEQ, "query advertises FRAME_SEQ");
+	check((w.flags & ~LVDA_PRESENT_FRAME_SEQ) ==
+	      (seq0 ? LVDA_PRESENT_CHANGED : LVDA_PRESENT_TIMEOUT),
 	      "query reports CHANGED iff the sequence differs");
 	check(get_frame(&fr) == 0 && fr.flags == LVDA_FRAME_EMPTY &&
 	      fr.dma_buf_fds[0] == -1,
 	      "GET_FRAME before modeset is EMPTY");
 
 	/* --- input validation ---------------------------------------- */
-	memset(&w, 0, sizeof(w));
-	w.crtc_id = crtc_id;
-	w.reserved = 1;
+	w = (struct lvda_wait_present){ .crtc_id = crtc_id, .request = 1u << 7 };
 	check(ioctl(fd, DRM_IOCTL_LVDA_WAIT_PRESENT, &w) < 0 && errno == EINVAL,
-	      "WAIT_PRESENT rejects nonzero reserved");
+	      "WAIT_PRESENT rejects unknown request bits");
+	w = (struct lvda_wait_present){ .crtc_id = crtc_id, .reserved = 1 };
+	check(ioctl(fd, DRM_IOCTL_LVDA_WAIT_PRESENT, &w) < 0 && errno == EINVAL,
+	      "WAIT_PRESENT rejects nonzero tail reserved");
 	memset(&w, 0, sizeof(w));
 	w.crtc_id = crtc_id;
 	w.timeout_ms = LVDA_PRESENT_MAX_TIMEOUT_MS + 1;
@@ -452,14 +643,16 @@ int main(void)
 	      "nonblocking flip queued");
 	check(wait_present(seq1, 0, &w) == 0, "query right after the flip");
 	if (w.sequence == seq1)
-		check(w.flags == (LVDA_PRESENT_TIMEOUT | LVDA_PRESENT_PENDING),
+		check(w.flags == (LVDA_PRESENT_TIMEOUT | LVDA_PRESENT_PENDING |
+				  LVDA_PRESENT_FRAME_SEQ),
 		      "the queued, unpresented flip reports PENDING");
 	else
 		printf("note: flip presented before the query; PENDING not observable\n");
 	double t0 = now_ms();
 
 	check(wait_present(seq1, 1000, &w) == 0 &&
-	      w.flags == LVDA_PRESENT_CHANGED && w.sequence == seq1 + 1,
+	      w.flags == (LVDA_PRESENT_CHANGED | LVDA_PRESENT_FRAME_SEQ) &&
+	      w.sequence == seq1 + 1,
 	      "WAIT_PRESENT wakes on the flip, sequence +1");
 	snprintf(msg, sizeof(msg), "woke within one refresh (%.2f ms)", now_ms() - t0);
 	check(now_ms() - t0 < 40.0, msg);
@@ -473,10 +666,12 @@ int main(void)
 	/* --- no commits: timeout ------------------------------------- */
 	t0 = now_ms();
 	check(wait_present(w.sequence, 50, &w) == 0 &&
-	      w.flags == LVDA_PRESENT_TIMEOUT,
+	      w.flags == (LVDA_PRESENT_TIMEOUT | LVDA_PRESENT_FRAME_SEQ),
 	      "WAIT_PRESENT times out with no commits");
 	snprintf(msg, sizeof(msg), "timeout honoured (%.2f ms >= 40)", now_ms() - t0);
 	check(now_ms() - t0 >= 40.0, msg);
+
+	check_frame_sequence(cursor_id, fb[1], fb[0]);
 
 	/* --- PRIME-imported buffer exports its original DMA-BUF ------ */
 	int foreign = open_foreign(add.drm_card_minor);

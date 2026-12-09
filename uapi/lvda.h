@@ -20,7 +20,7 @@
 #define LVDA_IOC_MAGIC 'V'
 
 #define LVDA_PROTOCOL_MAJOR 2
-#define LVDA_PROTOCOL_MINOR 4
+#define LVDA_PROTOCOL_MINOR 5
 #define LVDA_PROTOCOL_PATCH 0
 
 /* Feature flags for lvda_add.flags. */
@@ -84,6 +84,25 @@ struct lvda_remove {
 	__u32 reserved;         /* MBZ */
 };
 
+/*
+ * Change the mode of a monitor this file added (protocol >= 2.5). The EDID is
+ * re-synthesized with the same client_id, name and physical size requested
+ * at ADD (a derived size is re-derived from the new pixel count), the
+ * connector stays connected, and a hotplug event announces the new EDID. The
+ * compositor picks the new mode up on its next probe; the monitor keeps its
+ * connector, CRTC and identity. Errors are those of LVDA_IOC_ADD, plus
+ * -EINVAL when monitor_id is not owned by this file.
+ */
+struct lvda_set_mode {
+	/* IN */
+	__u32 monitor_id;       /* as returned by LVDA_IOC_ADD */
+	__u32 width;            /* 1..8192 */
+	__u32 height;           /* 1..8192 */
+	__u32 refresh_mhz;      /* 1000..1000000 (milli-Hz) */
+	__u32 flags;            /* LVDA_F_* */
+	__u32 reserved[3];      /* MBZ */
+};
+
 struct lvda_version {
 	__u8 major;
 	__u8 minor;
@@ -94,6 +113,7 @@ struct lvda_version {
 #define LVDA_IOC_ADD      _IOWR(LVDA_IOC_MAGIC, 1, struct lvda_add)
 #define LVDA_IOC_REMOVE   _IOW (LVDA_IOC_MAGIC, 2, struct lvda_remove)
 #define LVDA_IOC_VERSION  _IOR (LVDA_IOC_MAGIC, 3, struct lvda_version)
+#define LVDA_IOC_SET_MODE _IOW (LVDA_IOC_MAGIC, 4, struct lvda_set_mode)
 
 /*
  * Presentation events (protocol >= 2.3).
@@ -103,12 +123,21 @@ struct lvda_version {
  * privilege drmModeGetFB2() needs to return buffer handles. An older module
  * rejects them with EINVAL.
  *
- * Each CRTC keeps a monotonic presentation sequence. It advances once per
- * completed atomic commit that touches the CRTC or its primary plane (page
- * flips, cursor moves, modesets), after the commit's flip has completed.
+ * Each CRTC keeps two monotonic counters:
+ *   - sequence advances once per completed atomic commit that touches the
+ *     CRTC, its primary plane or its cursor plane (page flips, cursor moves,
+ *     modesets), after the commit's flip has completed;
+ *   - frame_sequence (>= 2.5) advances only on the commits among those that
+ *     change what the primary plane shows: a different framebuffer, source
+ *     or destination rectangle, or visibility, a modeset, a colour-management
+ *     or VRR change, or a connector property change. Cursor-only commits and
+ *     re-commits of the same framebuffer leave it alone.
  * A capturer waits with LVDA_DRM_WAIT_PRESENT, then takes the newest
  * presented framebuffer with LVDA_DRM_GET_FRAME. Missed sequences are
- * coalesced: GET_FRAME always returns the newest one.
+ * coalesced: GET_FRAME always returns the newest one. A capturer that
+ * composites the cursor itself wakes on `sequence` and calls GET_FRAME only
+ * when frame_sequence moved; one that does not draw the cursor can wait on
+ * frame_sequence alone with LVDA_PRESENT_REQ_FRAME.
  *
  * Protocol 2.4 adds, without breaking 2.3 callers:
  *   - LVDA_PRESENT_PENDING in lvda_wait_present.flags: a newer commit has
@@ -120,6 +149,11 @@ struct lvda_version {
  *     against 2.4 running on a 2.3 module gets its own input tail back
  *     unchanged; it must trust sync_file_fds only when LVDA_FRAME_SYNC_FILES
  *     is set in flags.
+ *
+ * Protocol 2.5 grows lvda_wait_present from 32 to 48 bytes the same way:
+ * the old `reserved` word becomes `request`, and frame_sequence follows. A
+ * 2.5 caller must trust frame_sequence only when LVDA_PRESENT_FRAME_SEQ is
+ * set in flags; an older module rejects a nonzero request with EINVAL.
  */
 #define LVDA_DRM_IOCTL_BASE    'd'   /* == DRM_IOCTL_BASE */
 #define LVDA_DRM_COMMAND_BASE  0x40  /* == DRM_COMMAND_BASE */
@@ -129,9 +163,14 @@ struct lvda_version {
 #define LVDA_PRESENT_MAX_TIMEOUT_MS 1000u
 
 /* lvda_wait_present.flags (OUT) */
-#define LVDA_PRESENT_CHANGED (1u << 0)  /* sequence differs from the input */
+#define LVDA_PRESENT_CHANGED (1u << 0)  /* waited-on counter differs from the input */
 #define LVDA_PRESENT_TIMEOUT (1u << 1)  /* timed out (or query) unchanged */
 #define LVDA_PRESENT_PENDING (1u << 2)  /* >= 2.4: newer commit not presented yet */
+#define LVDA_PRESENT_FRAME_SEQ (1u << 3) /* >= 2.5: frame_sequence was filled */
+
+/* lvda_wait_present.request (IN, >= 2.5) */
+#define LVDA_PRESENT_REQ_FRAME (1u << 0)  /* wait on frame_sequence, not sequence */
+#define LVDA_PRESENT_REQ_ALL   LVDA_PRESENT_REQ_FRAME
 
 /* lvda_frame.flags (OUT): exactly one of READY / EMPTY is set. */
 #define LVDA_FRAME_READY (1u << 0)  /* descriptors below are valid */
@@ -150,6 +189,8 @@ struct lvda_version {
  * newest sequence and its CLOCK_MONOTONIC completion time either way.
  * PENDING (>= 2.4) means another commit for this CRTC is in flight, so a
  * newer presentation will follow within about one refresh period.
+ * With LVDA_PRESENT_REQ_FRAME (>= 2.5) the wait compares frame_sequence
+ * instead, and `sequence` is output only.
  */
 struct lvda_wait_present {
 	__u32 crtc_id;          /* IN: DRM CRTC object id */
@@ -157,7 +198,10 @@ struct lvda_wait_present {
 	__u64 sequence;         /* IN: last seen; OUT: newest */
 	__u64 timestamp_ns;     /* OUT: CLOCK_MONOTONIC time of `sequence` */
 	__u32 flags;            /* OUT: LVDA_PRESENT_* */
-	__u32 reserved;         /* MBZ */
+	__u32 request;          /* IN: LVDA_PRESENT_REQ_* (MBZ before 2.5) */
+	/* protocol >= 2.5 */
+	__u64 frame_sequence;   /* IN: last seen (REQ_FRAME); OUT: newest */
+	__u64 reserved;         /* MBZ */
 };
 
 /*
@@ -208,7 +252,8 @@ struct lvda_frame {
 _Static_assert(sizeof(struct lvda_add)     == 104, "lvda_add ABI drift");
 _Static_assert(sizeof(struct lvda_remove)  == 8,  "lvda_remove ABI drift");
 _Static_assert(sizeof(struct lvda_version) == 4,  "lvda_version ABI drift");
-_Static_assert(sizeof(struct lvda_wait_present) == 32, "lvda_wait_present ABI drift");
+_Static_assert(sizeof(struct lvda_set_mode) == 32, "lvda_set_mode ABI drift");
+_Static_assert(sizeof(struct lvda_wait_present) == 48, "lvda_wait_present ABI drift");
 _Static_assert(sizeof(struct lvda_frame)   == 144, "lvda_frame ABI drift");
 #endif
 

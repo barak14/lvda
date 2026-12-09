@@ -2,10 +2,10 @@
 /*
  * Connector capability properties: ADD a monitor on the lvda card, then
  * assert every connector exposes the optional capability properties —
- * vrr_capable (immutable, == 1), Colorspace (enum carrying BT2020_RGB and
- * BT2020_YCC), HDR_OUTPUT_METADATA (blob) — and that every CRTC exposes the
- * atomic VRR_ENABLED property. Skip with success when /dev/lvda or the lvda
- * DRM card is absent.
+ * vrr_capable (0 before Linux 7, 1 otherwise), Colorspace (enum carrying
+ * BT2020_RGB and BT2020_YCC), and HDR_OUTPUT_METADATA (blob). Every CRTC
+ * also exposes the atomic VRR_ENABLED property. Skip with success when
+ * /dev/lvda or the lvda DRM card is absent.
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 #include <xf86drm.h>
@@ -145,6 +146,15 @@ int main(void)
 		return EXIT_SUCCESS;
 	}
 
+	struct utsname uts;
+	if (uname(&uts) < 0) {
+		perror("uname");
+		close(fd);
+		close(lvda_fd);
+		return EXIT_FAILURE;
+	}
+	unsigned int expected_vrr = strtoul(uts.release, NULL, 10) >= 7;
+
 	drmModeResPtr res = drmModeGetResources(fd);
 	if (!res || res->count_connectors == 0 || res->count_crtcs == 0) {
 		fprintf(stderr, "no connectors/crtcs on %s\n", card);
@@ -167,11 +177,13 @@ int main(void)
 			fprintf(stderr, "connector %u: vrr_capable missing\n",
 				id);
 			rc = 1;
-		} else if (vrr != 1) {
+		} else if (vrr != expected_vrr) {
 			fprintf(stderr,
-				"connector %u: vrr_capable=%llu, want 1\n",
-				id, (unsigned long long)vrr);
+				"connector %u: vrr_capable=%llu, want %u\n",
+				id, (unsigned long long)vrr, expected_vrr);
 			rc = 1;
+		} else {
+			printf("ok  : connector %u: vrr_capable=%u\n", id, expected_vrr);
 		}
 
 		if (!find_prop(fd, id, DRM_MODE_OBJECT_CONNECTOR,

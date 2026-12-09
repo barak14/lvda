@@ -15,6 +15,9 @@
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_gem_shmem_helper.h>
 #include <drm/drm_managed.h>
+#include <drm/drm_modeset_lock.h>
+#include <drm/drm_print.h>
+#include <drm/drm_rect.h>
 #include <drm/drm_mode_config.h>
 #include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_plane.h>
@@ -39,6 +42,7 @@
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/reboot.h>
 #include <linux/version.h>
 #include <linux/capability.h>
 #include <linux/fcntl.h>
@@ -68,15 +72,28 @@ typedef struct drm_atomic_state lvda_atomic_txn;
 /*
  * Linux 7.0 added the DRM vblank-timer helpers. With them, lvda emulates a
  * real vblank (fixed-rate when VRR is off, one capped vblank per flip when VRR
- * is on). Older kernels keep the original fake-vblank behaviour, where every
- * flip completes immediately.
+ * is on). Older kernels get a driver-owned fixed-rate vblank timer and do
+ * not advertise VRR.
  */
+#include <drm/drm_vblank.h>
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
 #define LVDA_HAS_VBLANK_HELPER 1
-#include <drm/drm_vblank.h>
 #include <drm/drm_vblank_helper.h>
 #else
 #define LVDA_HAS_VBLANK_HELPER 0
+#endif
+
+/* Linux 6.13 added hrtimer_setup(). */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 13, 0)
+static inline void lvda_hrtimer_setup(struct hrtimer *timer,
+				      enum hrtimer_restart (*fn)(struct hrtimer *),
+				      clockid_t clock_id,
+				      enum hrtimer_mode mode)
+{
+	hrtimer_init(timer, clock_id, mode);
+	timer->function = fn;
+}
+#define hrtimer_setup lvda_hrtimer_setup
 #endif
 
 /* EDID format constants in lvda_edid.h mirror <drm/drm_edid.h>; verify they
@@ -121,15 +138,21 @@ struct lvda_monitor {
 	u32 height;
 	u32 refresh_mhz;
 	u32 flags;
+	/* ADD-time identity, reused when SET_MODE re-synthesizes the EDID. */
+	u8 name[LVDA_NAME_FIELD_LEN];
+	u32 phys_width_mm;
+	u32 phys_height_mm;
 	/*
 	 * Presentation tracking for LVDA_DRM_WAIT_PRESENT / LVDA_DRM_GET_FRAME.
 	 * present_sequence advances once per completed commit touching this
-	 * monitor; present_fb holds a reference to the newest presented
-	 * primary framebuffer (NULL while the CRTC is off).
+	 * monitor, frame_sequence only on those that change the primary
+	 * plane's content; present_fb holds a reference to the newest
+	 * presented primary framebuffer (NULL while the CRTC is off).
 	 */
 	spinlock_t present_lock;
 	wait_queue_head_t present_waitq;
 	atomic64_t present_sequence;
+	atomic64_t frame_sequence;
 	u64 present_timestamp_ns;		/* under present_lock */
 	struct drm_framebuffer *present_fb;	/* under present_lock */
 	/* Commits touching this monitor submitted but not yet published. */
@@ -143,12 +166,20 @@ struct lvda_monitor {
 	atomic64_t synthetic_vblank_counter;
 	/* CLOCK_MONOTONIC ns of the last generated vblank; 0 = none yet. */
 	atomic64_t vrr_vblank_timestamp_ns;
+#else
+	/* Periodic vblank at the mode's refresh while vblank is enabled. */
+	struct hrtimer vblank_hrtimer;
+	ktime_t vblank_period;
 #endif
 };
 
 struct lvda_device {
 	struct drm_device drm;
 	struct mutex lock;		/* serializes monitor slot state */
+	/* Set by the reboot notifier; commits other than its own fail. */
+	bool quiesced;
+	struct drm_modeset_acquire_ctx *quiesce_ctx;
+	struct notifier_block reboot_nb;
 	unsigned int n_monitors;
 	struct lvda_monitor monitors[];
 };
@@ -247,6 +278,34 @@ static void lvda_pending_put(struct lvda_monitor *mon)
 		atomic_set(&mon->pending_commits, 0);
 }
 
+/* Whether a commit that touches mon changes what its primary plane shows. */
+static bool lvda_commit_changes_frame(lvda_atomic_txn *state,
+				      struct lvda_monitor *mon)
+{
+	struct drm_crtc_state *old_crtc =
+		drm_atomic_get_old_crtc_state(state, &mon->crtc);
+	struct drm_crtc_state *new_crtc =
+		drm_atomic_get_new_crtc_state(state, &mon->crtc);
+	struct drm_plane_state *old_primary =
+		drm_atomic_get_old_plane_state(state, &mon->primary);
+	struct drm_plane_state *new_primary =
+		drm_atomic_get_new_plane_state(state, &mon->primary);
+
+	if (new_crtc && (drm_atomic_crtc_needs_modeset(new_crtc) ||
+			 new_crtc->color_mgmt_changed ||
+			 new_crtc->vrr_enabled != old_crtc->vrr_enabled))
+		return true;
+	if (drm_atomic_get_new_connector_state(state, &mon->connector))
+		return true;
+	if (!new_primary)
+		return false;
+	return new_primary->fb != old_primary->fb ||
+	       new_primary->crtc != old_primary->crtc ||
+	       new_primary->visible != old_primary->visible ||
+	       !drm_rect_equals(&new_primary->src, &old_primary->src) ||
+	       !drm_rect_equals(&new_primary->dst, &old_primary->dst);
+}
+
 /*
  * Publish a presentation on every monitor this commit touched. Runs from the
  * commit tail once the flip has completed, so the sequence advances when the
@@ -264,11 +323,12 @@ static void lvda_publish_presentations(lvda_atomic_txn *state)
 		struct drm_plane_state *primary =
 			drm_atomic_get_new_plane_state(state, &mon->primary);
 		struct drm_framebuffer *old_fb = NULL, *new_fb = NULL;
-		bool update_fb = false;
+		bool update_fb = false, frame_changed;
 
 		if (!lvda_commit_touches(state, mon))
 			continue;
 
+		frame_changed = lvda_commit_changes_frame(state, mon);
 		if (crtc_state && !crtc_state->active) {
 			update_fb = true;
 		} else if (primary) {
@@ -287,6 +347,8 @@ static void lvda_publish_presentations(lvda_atomic_txn *state)
 		}
 		mon->present_timestamp_ns = ktime_get_ns();
 		atomic64_inc(&mon->present_sequence);
+		if (frame_changed)
+			atomic64_inc(&mon->frame_sequence);
 		lvda_pending_put(mon);
 		spin_unlock(&mon->present_lock);
 
@@ -305,7 +367,6 @@ static void lvda_atomic_commit_tail(lvda_atomic_txn *state)
 	drm_atomic_helper_commit_modeset_enables(dev, state);
 	drm_atomic_helper_fake_vblank(state);
 	drm_atomic_helper_commit_hw_done(state);
-#if LVDA_HAS_VBLANK_HELPER
 	/*
 	 * The CRTC's vblank emulation is the only pacing point: flip_done
 	 * completes when the armed event is delivered. Waiting for a vblank
@@ -313,9 +374,6 @@ static void lvda_atomic_commit_tail(lvda_atomic_txn *state)
 	 * where no vblank fires without a flip.
 	 */
 	drm_atomic_helper_wait_for_flip_done(dev, state);
-#else
-	drm_atomic_helper_wait_for_vblanks(dev, state);
-#endif
 	lvda_publish_presentations(state);
 	drm_atomic_helper_cleanup_planes(dev, state);
 }
@@ -332,6 +390,9 @@ static int lvda_atomic_commit(struct drm_device *dev, lvda_atomic_txn *state,
 	struct lvda_device *ldev = to_lvda(dev);
 	unsigned int i;
 	int ret;
+
+	if (READ_ONCE(ldev->quiesced) && state->acquire_ctx != ldev->quiesce_ctx)
+		return -ENODEV;
 
 	for (i = 0; i < ldev->n_monitors; i++)
 		if (lvda_commit_touches(state, &ldev->monitors[i]))
@@ -366,20 +427,25 @@ static int lvda_wait_present_ioctl(struct drm_device *dev, void *data,
 {
 	struct lvda_wait_present *req = data;
 	struct lvda_monitor *mon;
-	u64 requested = req->sequence;
+	bool by_frame = req->request & LVDA_PRESENT_REQ_FRAME;
+	u64 requested = by_frame ? req->frame_sequence : req->sequence;
+	atomic64_t *counter;
+	u64 newest;
 
-	if (req->reserved || req->timeout_ms > LVDA_PRESENT_MAX_TIMEOUT_MS)
+	if (req->reserved || req->request & ~LVDA_PRESENT_REQ_ALL ||
+	    req->timeout_ms > LVDA_PRESENT_MAX_TIMEOUT_MS)
 		return -EINVAL;
 	if (!capable(CAP_SYS_ADMIN))
 		return -EACCES;
 	mon = lvda_find_monitor(dev, file, req->crtc_id);
 	if (!mon)
 		return -ENOENT;
+	counter = by_frame ? &mon->frame_sequence : &mon->present_sequence;
 
 	if (req->timeout_ms) {
 		long ret = wait_event_interruptible_timeout(
 			mon->present_waitq,
-			(u64)atomic64_read(&mon->present_sequence) != requested,
+			(u64)atomic64_read(counter) != requested,
 			msecs_to_jiffies(req->timeout_ms));
 
 		if (ret < 0)
@@ -388,10 +454,13 @@ static int lvda_wait_present_ioctl(struct drm_device *dev, void *data,
 
 	spin_lock(&mon->present_lock);
 	req->sequence = atomic64_read(&mon->present_sequence);
+	req->frame_sequence = atomic64_read(&mon->frame_sequence);
 	req->timestamp_ns = mon->present_timestamp_ns;
 	spin_unlock(&mon->present_lock);
-	req->flags = req->sequence != requested ? LVDA_PRESENT_CHANGED
-						: LVDA_PRESENT_TIMEOUT;
+	newest = by_frame ? req->frame_sequence : req->sequence;
+	req->flags = newest != requested ? LVDA_PRESENT_CHANGED
+					 : LVDA_PRESENT_TIMEOUT;
+	req->flags |= LVDA_PRESENT_FRAME_SEQ;
 	if (atomic_read(&mon->pending_commits))
 		req->flags |= LVDA_PRESENT_PENDING;
 	return 0;
@@ -746,6 +815,108 @@ static void lvda_vrr_timer_cleanup(struct drm_device *dev, void *data)
 	(void)dev;
 	hrtimer_cancel(&mon->vrr_hrtimer);
 }
+#else /* !LVDA_HAS_VBLANK_HELPER */
+/*
+ * Fixed-rate vblank for kernels without the vblank-timer helpers, after the
+ * pre-7.0 upstream VKMS driver: an hrtimer ticks at the mode's frame
+ * duration while vblank is enabled, and flips complete on the next tick.
+ */
+static enum hrtimer_restart lvda_vblank_simulate(struct hrtimer *timer)
+{
+	struct lvda_monitor *mon = container_of(timer, struct lvda_monitor,
+						vblank_hrtimer);
+	bool fence_cookie;
+
+	fence_cookie = dma_fence_begin_signalling();
+	hrtimer_forward_now(&mon->vblank_hrtimer, mon->vblank_period);
+	drm_crtc_handle_vblank(&mon->crtc);
+	dma_fence_end_signalling(fence_cookie);
+
+	return HRTIMER_RESTART;
+}
+
+static int lvda_crtc_enable_vblank(struct drm_crtc *crtc)
+{
+	struct drm_vblank_crtc *vblank =
+		&crtc->dev->vblank[drm_crtc_index(crtc)];
+	struct lvda_monitor *mon = crtc_to_monitor(crtc);
+
+	mon->vblank_period = ns_to_ktime(vblank->framedur_ns);
+	hrtimer_start(&mon->vblank_hrtimer, mon->vblank_period,
+		      HRTIMER_MODE_REL);
+	return 0;
+}
+
+static void lvda_crtc_disable_vblank(struct drm_crtc *crtc)
+{
+	hrtimer_cancel(&crtc_to_monitor(crtc)->vblank_hrtimer);
+}
+
+/* The timer is forwarded before the vblank is handled, so the tick being
+ * handled is one period before the next expiry. */
+static bool lvda_crtc_get_vblank_timestamp(struct drm_crtc *crtc,
+					   int *max_error,
+					   ktime_t *vblank_time,
+					   bool in_vblank_irq)
+{
+	struct drm_vblank_crtc *vblank =
+		&crtc->dev->vblank[drm_crtc_index(crtc)];
+	struct lvda_monitor *mon = crtc_to_monitor(crtc);
+
+	(void)max_error;
+	(void)in_vblank_irq;
+	if (!READ_ONCE(vblank->enabled)) {
+		*vblank_time = ktime_get();
+		return true;
+	}
+
+	*vblank_time = READ_ONCE(mon->vblank_hrtimer.node.expires);
+	if (WARN_ON(*vblank_time == vblank->time))
+		return true;
+	*vblank_time -= mon->vblank_period;
+	return true;
+}
+
+static void lvda_crtc_atomic_flush(struct drm_crtc *crtc,
+				   lvda_atomic_txn *state)
+{
+	struct drm_crtc_state *new_state =
+		drm_atomic_get_new_crtc_state(state, crtc);
+	struct drm_pending_vblank_event *event;
+
+	spin_lock_irq(&crtc->dev->event_lock);
+	event = new_state->event;
+	new_state->event = NULL;
+	if (event) {
+		if (drm_crtc_vblank_get(crtc) == 0)
+			drm_crtc_arm_vblank_event(crtc, event);
+		else
+			drm_crtc_send_vblank_event(crtc, event);
+	}
+	spin_unlock_irq(&crtc->dev->event_lock);
+}
+
+static void lvda_crtc_atomic_enable(struct drm_crtc *crtc,
+				    lvda_atomic_txn *state)
+{
+	(void)state;
+	drm_crtc_vblank_on(crtc);
+}
+
+static void lvda_crtc_atomic_disable(struct drm_crtc *crtc,
+				     lvda_atomic_txn *state)
+{
+	(void)state;
+	drm_crtc_vblank_off(crtc);
+}
+
+static void lvda_vblank_timer_cleanup(struct drm_device *dev, void *data)
+{
+	struct lvda_monitor *mon = data;
+
+	(void)dev;
+	hrtimer_cancel(&mon->vblank_hrtimer);
+}
 #endif /* LVDA_HAS_VBLANK_HELPER */
 
 static void lvda_plane_atomic_update(struct drm_plane *plane,
@@ -841,15 +1012,19 @@ static const struct drm_crtc_funcs lvda_crtc_funcs = {
 	.enable_vblank = drm_crtc_vblank_helper_enable_vblank_timer,
 	.disable_vblank = drm_crtc_vblank_helper_disable_vblank_timer,
 	.get_vblank_timestamp = lvda_crtc_get_vblank_timestamp,
+#else
+	.enable_vblank = lvda_crtc_enable_vblank,
+	.disable_vblank = lvda_crtc_disable_vblank,
+	.get_vblank_timestamp = lvda_crtc_get_vblank_timestamp,
 #endif
 };
 
 static const struct drm_crtc_helper_funcs lvda_crtc_helper_funcs = {
 	.atomic_check = drm_crtc_helper_atomic_check,
-#if LVDA_HAS_VBLANK_HELPER
 	.atomic_flush = lvda_crtc_atomic_flush,
 	.atomic_enable = lvda_crtc_atomic_enable,
 	.atomic_disable = lvda_crtc_atomic_disable,
+#if LVDA_HAS_VBLANK_HELPER
 	.handle_vblank_timeout = lvda_crtc_handle_vblank,
 #endif
 };
@@ -1004,19 +1179,29 @@ static int lvda_validate_name(const __u8 name[LVDA_NAME_FIELD_LEN])
 	return 0;
 }
 
+static int lvda_validate_mode(u32 width, u32 height, u32 refresh_mhz,
+			      u32 flags)
+{
+	if (width < LVDA_DIM_MIN || width > LVDA_DIM_MAX)
+		return -EINVAL;
+
+	if (height < LVDA_DIM_MIN || height > LVDA_DIM_MAX)
+		return -EINVAL;
+
+	if (refresh_mhz < LVDA_REFRESH_MHZ_MIN ||
+	    refresh_mhz > LVDA_REFRESH_MHZ_MAX)
+		return -EINVAL;
+
+	if (flags & ~LVDA_F_ALL)
+		return -EINVAL;
+
+	return 0;
+}
+
 static int lvda_validate_add(const struct lvda_add *req)
 {
-	if (req->width < LVDA_DIM_MIN || req->width > LVDA_DIM_MAX)
-		return -EINVAL;
-
-	if (req->height < LVDA_DIM_MIN || req->height > LVDA_DIM_MAX)
-		return -EINVAL;
-
-	if (req->refresh_mhz < LVDA_REFRESH_MHZ_MIN ||
-	    req->refresh_mhz > LVDA_REFRESH_MHZ_MAX)
-		return -EINVAL;
-
-	if (req->flags & ~LVDA_F_ALL)
+	if (lvda_validate_mode(req->width, req->height, req->refresh_mhz,
+			       req->flags))
 		return -EINVAL;
 
 	if (req->reserved[0] || req->reserved[1])
@@ -1106,11 +1291,18 @@ static int lvda_init_monitor(struct lvda_device *ldev, unsigned int i)
 	ret = drmm_add_action_or_reset(drm, lvda_vrr_timer_cleanup, mon);
 	if (ret)
 		return ret;
+#else
+	hrtimer_setup(&mon->vblank_hrtimer, lvda_vblank_simulate,
+		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	ret = drmm_add_action_or_reset(drm, lvda_vblank_timer_cleanup, mon);
+	if (ret)
+		return ret;
 #endif
 
 	spin_lock_init(&mon->present_lock);
 	init_waitqueue_head(&mon->present_waitq);
 	atomic64_set(&mon->present_sequence, 0);
+	atomic64_set(&mon->frame_sequence, 0);
 	mon->present_timestamp_ns = 0;
 	mon->present_fb = NULL;
 	atomic_set(&mon->pending_commits, 0);
@@ -1149,7 +1341,8 @@ static int lvda_init_monitor(struct lvda_device *ldev, unsigned int i)
 	ret = drm_connector_attach_vrr_capable_property(&mon->connector);
 	if (ret)
 		return ret;
-	drm_connector_set_vrr_capable_property(&mon->connector, true);
+	drm_connector_set_vrr_capable_property(&mon->connector,
+					       LVDA_HAS_VBLANK_HELPER);
 
 	/* Linux 7.2 made this attach unconditional and dropped the error path. */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
@@ -1170,6 +1363,54 @@ static int lvda_init_monitor(struct lvda_device *ldev, unsigned int i)
 	mon->connector.status = connector_status_disconnected;
 
 	return 0;
+}
+
+/*
+ * Turn every monitor off and drop the presented framebuffers before the
+ * physical GPUs shut down, so no PRIME-imported buffer of theirs is still
+ * referenced from here. The card is unplugged first: ioctls then fail with
+ * ENODEV, and only the disable commit below gets through lvda_atomic_commit.
+ */
+static void lvda_quiesce(struct lvda_device *ldev)
+{
+	struct drm_device *drm = &ldev->drm;
+	struct drm_modeset_acquire_ctx ctx;
+	unsigned int i;
+	int ret;
+
+	drm_dev_unplug(drm);
+
+	DRM_MODESET_LOCK_ALL_BEGIN(drm, ctx, 0, ret);
+	ldev->quiesce_ctx = &ctx;
+	WRITE_ONCE(ldev->quiesced, true);
+	ret = drm_atomic_helper_disable_all(drm, &ctx);
+	DRM_MODESET_LOCK_ALL_END(drm, ctx, ret);
+	ldev->quiesce_ctx = NULL;
+	if (ret)
+		drm_warn(drm, "lvda: disabling monitors for shutdown failed: %d\n",
+			 ret);
+
+	for (i = 0; i < ldev->n_monitors; i++) {
+		struct lvda_monitor *mon = &ldev->monitors[i];
+		struct drm_framebuffer *fb;
+
+		spin_lock(&mon->present_lock);
+		fb = mon->present_fb;
+		mon->present_fb = NULL;
+		spin_unlock(&mon->present_lock);
+		if (fb)
+			drm_framebuffer_put(fb);
+		wake_up_interruptible_all(&mon->present_waitq);
+	}
+}
+
+static int lvda_reboot_notify(struct notifier_block *nb, unsigned long action,
+			      void *data)
+{
+	(void)action;
+	(void)data;
+	lvda_quiesce(container_of(nb, struct lvda_device, reboot_nb));
+	return NOTIFY_DONE;
 }
 
 int lvda_card_register(struct device *parent, unsigned int n_monitors)
@@ -1212,10 +1453,10 @@ int lvda_card_register(struct device *parent, unsigned int n_monitors)
 #if LVDA_HAS_VBLANK_HELPER
 	/* get_vblank_counter reports a full 32-bit synthetic counter. */
 	drm->max_vblank_count = U32_MAX;
+#endif
 	ret = drm_vblank_init(drm, n_monitors);
 	if (ret)
 		goto err_put;
-#endif
 
 	drm_mode_config_reset(drm);
 
@@ -1234,6 +1475,8 @@ int lvda_card_register(struct device *parent, unsigned int n_monitors)
 	if (ret)
 		goto err_put;
 
+	ldev->reboot_nb.notifier_call = lvda_reboot_notify;
+	register_reboot_notifier(&ldev->reboot_nb);
 	lvda_card = ldev;
 	return 0;
 
@@ -1250,7 +1493,9 @@ void lvda_card_unregister(void)
 		return;
 
 	lvda_card = NULL;
-	drm_dev_unregister(&ldev->drm);
+	unregister_reboot_notifier(&ldev->reboot_nb);
+	if (!READ_ONCE(ldev->quiesced))
+		drm_dev_unregister(&ldev->drm);
 	drm_dev_put(&ldev->drm);
 }
 
@@ -1265,7 +1510,7 @@ int lvda_monitor_add(void *owner, const struct lvda_add *req,
 	unsigned int i;
 	int len;
 
-	if (!ldev)
+	if (!ldev || READ_ONCE(ldev->quiesced))
 		return -ENODEV;
 
 	len = lvda_validate_add(req);
@@ -1305,6 +1550,9 @@ int lvda_monitor_add(void *owner, const struct lvda_add *req,
 	mon->height = req->height;
 	mon->refresh_mhz = req->refresh_mhz;
 	mon->flags = req->flags;
+	memcpy(mon->name, req->name, sizeof(mon->name));
+	mon->phys_width_mm = req->phys_width_mm;
+	mon->phys_height_mm = req->phys_height_mm;
 	gen = ++mon->generation;
 	mon->active = true;
 	mon->owner = owner;
@@ -1315,6 +1563,65 @@ int lvda_monitor_add(void *owner, const struct lvda_add *req,
 	*generation = gen;
 	*card_minor = ldev->drm.primary->index;
 	strscpy(name, mon->connector.name, 32);
+
+	drm_kms_helper_hotplug_event(&ldev->drm);
+
+	return 0;
+}
+
+int lvda_monitor_set_mode(void *owner, const struct lvda_set_mode *req)
+{
+	struct lvda_device *ldev = lvda_card;
+	struct lvda_monitor *mon;
+	u8 edid_buf[LVDA_EDID_SIZE];
+	int len;
+
+	if (!ldev || READ_ONCE(ldev->quiesced))
+		return -ENODEV;
+	if (req->monitor_id >= ldev->n_monitors ||
+	    req->reserved[0] || req->reserved[1] || req->reserved[2])
+		return -EINVAL;
+	len = lvda_validate_mode(req->width, req->height, req->refresh_mhz,
+				 req->flags);
+	if (len)
+		return len;
+
+	mon = &ldev->monitors[req->monitor_id];
+	mutex_lock(&ldev->lock);
+	if (mon->owner != owner) {
+		mutex_unlock(&ldev->lock);
+		return -EINVAL;
+	}
+	if (mon->width == req->width && mon->height == req->height &&
+	    mon->refresh_mhz == req->refresh_mhz && mon->flags == req->flags) {
+		mutex_unlock(&ldev->lock);
+		return 0;
+	}
+
+	len = lvda_synth_edid(&(struct lvda_edid_params) {
+		.client_id = mon->client_id,
+		.name = mon->name[0] ? (const char *)mon->name : NULL,
+		.width = req->width,
+		.height = req->height,
+		.refresh_mhz = req->refresh_mhz,
+		.phys_width_mm = mon->phys_width_mm,
+		.phys_height_mm = mon->phys_height_mm,
+		.hdr = !!(req->flags & LVDA_F_HDR),
+		.deep_color = !!(req->flags & LVDA_F_10BPC),
+	}, edid_buf);
+	if (len < 0) {
+		mutex_unlock(&ldev->lock);
+		return len;
+	}
+
+	memcpy(mon->edid_bytes, edid_buf, len);
+	mon->edid_len = len;
+	mon->width = req->width;
+	mon->height = req->height;
+	mon->refresh_mhz = req->refresh_mhz;
+	mon->flags = req->flags;
+	++mon->generation;
+	mutex_unlock(&ldev->lock);
 
 	drm_kms_helper_hotplug_event(&ldev->drm);
 

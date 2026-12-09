@@ -65,6 +65,16 @@ static long lvda_ioctl_remove(struct file *file, unsigned long arg)
 	return lvda_monitor_remove(file, req.monitor_id);
 }
 
+static long lvda_ioctl_set_mode(struct file *file, unsigned long arg)
+{
+	struct lvda_set_mode req;
+
+	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+		return -EFAULT;
+
+	return lvda_monitor_set_mode(file, &req);
+}
+
 static long lvda_ioctl_version(unsigned long arg)
 {
 	struct lvda_version ver = {
@@ -89,6 +99,8 @@ static long lvda_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return lvda_ioctl_remove(file, arg);
 	case LVDA_IOC_VERSION:
 		return lvda_ioctl_version(arg);
+	case LVDA_IOC_SET_MODE:
+		return lvda_ioctl_set_mode(file, arg);
 	default:
 		return -ENOTTY;
 	}

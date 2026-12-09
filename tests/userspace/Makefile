@@ -12,7 +12,7 @@ BINARIES := add_remove pool_cap fd_reap version edid_bytes debugfs_monitors
 
 DRM_BINARIES := modifier_negotiation kmsgrab_roundtrip displayid_mode \
 		connector_caps cursor_plane prime_import scanout_modifiers \
-		vblank_pacing present_frame
+		vblank_pacing present_frame set_mode
 
 HAVE_LIBDRM := $(shell pkg-config --exists libdrm 2>/dev/null && echo 1)
 
@@ -55,6 +55,9 @@ vblank_pacing: vblank_pacing.c ../../uapi/lvda.h
 	$(CC) $(CFLAGS) $(DRM_CFLAGS) $< -o $@ $(DRM_LIBS)
 
 present_frame: present_frame.c ../../uapi/lvda.h
+	$(CC) $(CFLAGS) $(DRM_CFLAGS) $< -o $@ $(DRM_LIBS)
+
+set_mode: set_mode.c ../../uapi/lvda.h
 	$(CC) $(CFLAGS) $(DRM_CFLAGS) $< -o $@ $(DRM_LIBS)
 
 run: $(BINARIES)

@@ -40,14 +40,16 @@ flowchart LR
 - **Connector** — `DRM_MODE_CONNECTOR_VIRTUAL`, named `Virtual-1` …
   `Virtual-N`. Reports `disconnected` until a monitor is up; while up, its
   probe returns exactly one mode — the requested one.
-- **CRTC vblank** (Linux ≥ 7.0) — emulated with the DRM vblank timer.
+- **CRTC vblank** — on Linux ≥ 7.0, emulated with the DRM vblank timer.
   With `VRR_ENABLED` off, a timer fires at the mode's refresh and flips
   complete on the next tick. With it on, the periodic timer stops and each
   flip produces one vblank: immediately if a full mode period has passed
   since the previous one, otherwise when it does. Flips are never delayed,
   only capped at the mode's refresh. A synthetic counter keeps sequence
   numbers at exactly +1 per flip. Ported from Vibeshine's VKMS fork
-  (GPL-2.0+). Older kernels complete every flip immediately (fake vblank).
+  (GPL-2.0+). Older kernels get a driver-owned fixed-rate timer, as in the
+  pre-7.0 upstream VKMS driver, and report `vrr_capable = 0`, so
+  compositors do not enable VRR there.
 
 ## Monitor lifecycle
 
@@ -82,6 +84,24 @@ sequenceDiagram
 OOM kill, anything — triggers `lvda_release_owner()`, which reaps every
 monitor that fd added and fires the disconnect hotplug event. A monitor can
 never outlive its owner.
+
+A host that holds the owning fd can change the monitor's mode in place with
+`LVDA_IOC_SET_MODE` (protocol ≥ 2.5): new size, refresh and HDR/10-bit flags,
+same connector, CRTC and EDID identity (client id, name, physical size). The
+connector stays connected; a hotplug event tells the compositor to re-probe
+the connector, whose mode list now holds only the new mode. This avoids the
+disconnect and reconnect that `REMOVE` + `ADD` would cause.
+`lvda-ctl` does not expose it, since its daemon owns the fd; hosts that open
+`/dev/lvda` themselves (such as Polaris) can call it directly.
+
+### Shutdown
+
+A reboot notifier runs after userspace has been stopped and before devices
+shut down. It unplugs the card (later ioctls fail with `ENODEV`), turns every
+monitor off and drops lvda's own references to presented framebuffers, so no
+PRIME-imported buffer of a render GPU is still held when that GPU's driver
+shuts down.
+PUT 177>:
 
 ## EDID synthesis
 
@@ -174,6 +194,20 @@ Protocol 2.4 adds two things, both from the same fork:
 handles both sizes, so 2.3 binaries keep working unchanged and never receive
 fences. A 2.4 binary on an older module must trust `sync_file_fds` only when
 `LVDA_FRAME_SYNC_FILES` is set in `flags`.
+
+Protocol 2.5 separates new frames from other presentations. `sequence`
+still advances on every commit touching the monitor, including cursor
+moves. The new `frame_sequence` in `lvda_wait_present` advances only when
+what the primary plane shows changes: a different framebuffer, source or
+destination rectangle, or visibility, a modeset, a colour-management or VRR
+change, or a connector property change. A capturer that composites the
+cursor itself, as Sunshine and Polaris do, can keep waking on `sequence`
+and call `GET_FRAME` and re-import only when `frame_sequence` moved, so a
+cursor move costs a cursor re-composite instead of a new frame import. A capturer
+that does not draw the cursor can wait on `frame_sequence` alone with
+`LVDA_PRESENT_REQ_FRAME`. `lvda_wait_present` grew from 32 to 48 bytes the
+same way `lvda_frame` did; a 2.5 binary must trust `frame_sequence` only
+when `LVDA_PRESENT_FRAME_SEQ` is set in `flags`.
 
 ## Observability
 

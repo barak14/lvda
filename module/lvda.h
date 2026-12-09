@@ -56,6 +56,13 @@ int lvda_monitor_add(void *owner, const struct lvda_add *req,
  * monitor_id is out of range or not owned by owner. */
 int lvda_monitor_remove(void *owner, __u32 monitor_id);
 
+/*
+ * Change the mode of a monitor owned by owner: re-synthesize its EDID with
+ * the ADD-time identity and fire a hotplug event. Same errors as
+ * lvda_monitor_add, plus -EINVAL when the monitor is not owned by owner.
+ */
+int lvda_monitor_set_mode(void *owner, const struct lvda_set_mode *req);
+
 /* Best-effort rollback for ADD after a userspace copy-out failure. */
 void lvda_monitor_abort_add(void *owner, __u32 monitor_id, __u64 generation);
 

@@ -102,8 +102,9 @@ render node makes KWin match the device to itself — still software.
 On Linux ≥ 7.0 the virtual output emulates a real vblank and supports VRR:
 with adaptive sync *always*, a flip is presented immediately unless it would
 exceed the mode's refresh, so leaving VRR on is the lowest-latency choice.
-On older kernels lvda has no vblank pacing; there, set the virtual output's
-VRR policy to *never* if your desktop enables adaptive sync by default.
+On older kernels lvda paces flips with a fixed-rate vblank at the mode's
+refresh and reports the output as not VRR-capable, so compositors leave
+adaptive sync off there.
 
 ## Verifying the zero-copy path
 

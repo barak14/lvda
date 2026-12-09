@@ -9,6 +9,7 @@
  *            after a full idle period completes immediately, and every flip
  *            advances the vblank sequence by exactly one.
  *   VRR off again: the periodic vblank resumes.
+ *   VRR on and off again are checked only on Linux 7.0 and later.
  *
  * Skips with success when /dev/lvda, the lvda card, or DRM master is
  * unavailable. Timing bounds are loose enough for a virtme-ng guest.
@@ -24,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -253,6 +255,13 @@ int main(void)
 	if (lvda_fd < 0)
 		return skip("/dev/lvda absent");
 
+	struct utsname uts;
+	if (uname(&uts) < 0) {
+		perror("uname");
+		return EXIT_FAILURE;
+	}
+	int has_vrr = strtoul(uts.release, NULL, 10) >= 7;
+
 	struct lvda_add add;
 
 	memset(&add, 0, sizeof(add));
@@ -399,6 +408,11 @@ int main(void)
 		 lat);
 	check(lat >= 0.3 * period_ms, msg);
 
+	if (!has_vrr) {
+		puts("SKIP: vblank_pacing: VRR on and off-again checks require Linux 7.0 or later");
+		goto out;
+	}
+
 	/* --- VRR on: one capped vblank per flip ----------------------- */
 	check(set_vrr(1) == 0, "VRR on: VRR_ENABLED=1 committed");
 
@@ -436,6 +450,7 @@ int main(void)
 		 mean_iv);
 	check(mean_iv > 0.85 * period_ms && mean_iv < 1.15 * period_ms, msg);
 
+out:
 	printf("%s: vblank_pacing (%d failure(s))\n",
 	       failures ? "FAIL" : "PASS", failures);
 	close(drm_fd);
