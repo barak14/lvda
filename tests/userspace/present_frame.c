@@ -170,7 +170,9 @@ static int count_fds(void)
 /* vgem fence ioctls (include/uapi/drm/vgem_drm.h), declared here so the
  * test does not depend on where the distro installs that header. */
 struct test_vgem_fence_attach {
-	uint32_t handle, flags, out_fence, pad;
+	uint32_t handle, flags, out_fence;
+	/* cppcheck-suppress unusedStructMember */
+	uint32_t pad;
 };
 struct test_vgem_fence_signal {
 	uint32_t fence, flags;
@@ -300,7 +302,7 @@ static int waiter_sleeping(pid_t pid, double deadline)
 		FILE *f = fopen(path, "r");
 		if (!f)
 			return 0;
-		char *end = fgets(stat, sizeof(stat), f) ? strrchr(stat, ')') : NULL;
+		const char *end = fgets(stat, sizeof(stat), f) ? strrchr(stat, ')') : NULL;
 		fclose(f);
 		if (end && end[1] == ' ' && end[2] == 'S')
 			return 1;
@@ -581,7 +583,7 @@ int main(void)
 
 	/* --- modeset: frame exported, same buffer -------------------- */
 	int dmabuf[2];
-	uint32_t fb[2] = { make_fb(fd, &dmabuf[0]), make_fb(fd, &dmabuf[1]) };
+	const uint32_t fb[2] = { make_fb(fd, &dmabuf[0]), make_fb(fd, &dmabuf[1]) };
 
 	if (!fb[0] || !fb[1])
 		return skip("dumb buffers unavailable (no DRM master)");
