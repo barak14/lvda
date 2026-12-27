@@ -76,7 +76,7 @@ case "$fmt" in
 	arch)
 		tool=makepkg
 		build_cmd="cd \"$here/arch\" && ./makedist.sh && makepkg -f"
-		install_hint="sudo pacman -U $here/arch/*.pkg.tar.zst"
+		install_hint=""   # named after the build, which sets the version
 		;;
 	deb)
 		tool=dpkg-buildpackage
@@ -112,4 +112,7 @@ command -v "$tool" >/dev/null 2>&1 || {
 }
 
 sh -c "$build_cmd"
+if [ "$fmt" = arch ]; then
+	install_hint="sudo pacman -U $(cd "$here/arch" && makepkg --packagelist | grep -v -- '-debug-')"
+fi
 echo "install with: $install_hint"

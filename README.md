@@ -48,8 +48,8 @@ Moonlight at the client's native mode.
 
 ```sh
 ./build.sh                          # build the native DKMS package...
-sudo pacman -U packaging/arch/*.pkg.tar.zst   # ...install with the command it prints
-sudo modprobe lvda                  # autoloads at boot from then on
+sudo pacman -U packaging/arch/lvda-dkms-<version>.pkg.tar.zst   # ...install with the command it prints
+sudo modprobe lvda                  # not needed on Arch; autoloads at boot from then on
 sudo gpasswd -a "$USER" lvda        # /dev/lvda is root:lvda 0660; re-login
 
 lvda-ctl up --width 2560 --height 1440 --fps 144

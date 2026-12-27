@@ -43,7 +43,13 @@ cd packaging/arch
 makepkg -si                            # build + install (pulls dkms)
 ```
 
-Re-run `./makedist.sh && makepkg -fi` after editing the sources.
+Re-run `./makedist.sh && makepkg -fi` after editing or pulling the sources: DKMS
+builds the installed copy, not this checkout. Each build has its own version,
+`0.1.0.r<commits>.g<hash>`, plus `.d<timestamp>` for uncommitted changes, so
+`pacman -Q lvda-dkms` shows which commit is installed.
+
+After DKMS has run, a pacman hook loads the module and warns about any installed
+kernel that has no lvda module. Check for that warning after a kernel update.
 
 ### Debian / Ubuntu — `.deb`
 

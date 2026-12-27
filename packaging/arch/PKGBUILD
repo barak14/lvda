@@ -9,7 +9,7 @@
 
 pkgname=lvda-dkms
 _pkgname=lvda
-pkgver=0.1.0
+pkgver=$(<"$startdir/VERSION")   # written by makedist.sh
 pkgrel=1
 pkgdesc="Linux virtual display kernel module for Sunshine/Apollo streaming (DKMS sources)"
 arch=('x86_64')
@@ -41,6 +41,7 @@ package() {
     # DKMS source tree: module sources + uapi + dkms.conf.
     install -dm755 "$dkmsroot"
     install -Dm644 "$srcroot/packaging/dkms.conf" "$dkmsroot/dkms.conf"
+    sed -i "s/^PACKAGE_VERSION=.*/PACKAGE_VERSION=\"$pkgver\"/" "$dkmsroot/dkms.conf"
     cp -a "$srcroot/module" "$dkmsroot/module"
     cp -a "$srcroot/uapi"   "$dkmsroot/uapi"
 
@@ -72,6 +73,12 @@ package() {
     # Autoload at boot so the card is always present.
     install -Dm644 "$srcroot/packaging/modules-load.d/lvda.conf" \
         "$pkgdir/usr/lib/modules-load.d/lvda.conf"
+
+    # Load the module once DKMS has built it, and report kernels without it.
+    install -Dm644 "$srcroot/packaging/arch/95-lvda-load.hook" \
+        "$pkgdir/usr/share/libalpm/hooks/95-lvda-load.hook"
+    install -Dm755 "$srcroot/packaging/arch/lvda-load.sh" \
+        "$pkgdir/usr/share/libalpm/scripts/lvda-load"
 
     # Documentation.
     install -Dm644 "$srcroot/LICENSE" \

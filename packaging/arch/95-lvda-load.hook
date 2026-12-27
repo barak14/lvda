@@ -1,0 +1,13 @@
+# Runs after 70-dkms-install.hook. systemd's own modules-load hook runs before it,
+# when the module is not built yet.
+[Trigger]
+Type = Path
+Operation = Install
+Operation = Upgrade
+Target = usr/src/lvda-*/dkms.conf
+Target = usr/lib/modules/*/vmlinuz
+
+[Action]
+Description = Checking the lvda virtual display module...
+When = PostTransaction
+Exec = /usr/share/libalpm/scripts/lvda-load
